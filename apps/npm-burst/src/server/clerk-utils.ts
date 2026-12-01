@@ -37,6 +37,15 @@ export async function getUserGitHubOauthAccess(
   }
 
   const clerk = getClerkClient(env);
+  const user = await clerk.users.getUser(userId);
+  if (
+    !user.externalAccounts.some(
+      (account) => account.provider === 'oauth_github'
+    )
+  ) {
+    return null;
+  }
+
   const tokens = await clerk.users.getUserOauthAccessToken(userId, 'github');
   const freshest = [...tokens.data]
     .sort(
