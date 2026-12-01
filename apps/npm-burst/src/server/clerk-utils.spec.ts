@@ -28,7 +28,7 @@ describe('getUserGitHubOauthAccess', () => {
 
   it('requests a token when the user has linked GitHub', async () => {
     getUser.mockResolvedValue({
-      externalAccounts: [{ provider: 'oauth_github' }],
+      externalAccounts: [{ provider: 'github' }],
     });
     getUserOauthAccessToken.mockResolvedValue({
       data: [{ token: 'github-token', scopes: ['public_repo'] }],

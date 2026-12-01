@@ -38,11 +38,7 @@ export async function getUserGitHubOauthAccess(
 
   const clerk = getClerkClient(env);
   const user = await clerk.users.getUser(userId);
-  if (
-    !user.externalAccounts.some(
-      (account) => account.provider === 'oauth_github'
-    )
-  ) {
+  if (!user.externalAccounts.some((account) => account.provider === 'github')) {
     return null;
   }
 
