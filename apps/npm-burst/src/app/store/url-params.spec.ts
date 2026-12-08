@@ -41,6 +41,7 @@ describe('url-params', () => {
       lifecycleThreshold: 75,
       lifecycleShowOnlySnapshotted: true,
       lifecycleMinPeak: 10,
+      healthWindow: '7d',
     };
     const search = writeStateToSearch(stateWith(changed), '');
     expect(readStateFromSearch(search)).toMatchObject(changed);

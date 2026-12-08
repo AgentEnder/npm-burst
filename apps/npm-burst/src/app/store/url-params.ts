@@ -6,7 +6,11 @@
  * keeps the address bar and the store in step, is `url-sync.ts`.
  */
 
-import type { MigrationTimeWindow, TimeWindow } from '../utils/time-window';
+import type {
+  HealthWindow,
+  MigrationTimeWindow,
+  TimeWindow,
+} from '../utils/time-window';
 
 export type VersionLevel = 'major' | 'minor' | 'patch';
 
@@ -37,6 +41,8 @@ export interface UrlViewState {
   lifecycleThreshold: number;
   lifecycleShowOnlySnapshotted: boolean;
   lifecycleMinPeak: number;
+  /** Trailing window for the Health tab's activity metrics. */
+  healthWindow: HealthWindow;
 }
 
 /**
@@ -263,6 +269,14 @@ const QUERY_PARAMS: readonly UrlParam<any>[] = [
     'lifecycleMinPeak',
     0,
     (v) => v >= 0 && v <= 100
+  ),
+
+  // Health
+  enumParam<HealthWindow>(
+    'health.window',
+    'healthWindow',
+    ['30d', '7d'],
+    '30d'
   ),
 ];
 

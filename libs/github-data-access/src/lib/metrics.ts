@@ -1,13 +1,20 @@
 import { isBotActor } from './bots';
+import { FULL_FETCH_WINDOW_MS } from './github-health-fetch';
 import { hoursBetween, summarizeDurations } from './stats';
 import type {
   BotPattern,
   ComputedHealthMetrics,
   FilterConfig,
   GitHubActor,
+  HealthActivity,
+  IssueActivity,
   IssueInteraction,
+  PullRequestActivity,
   RawGitHubHealthData,
+  RawIssueNode,
   RawOpenItemCollection,
+  RawPullRequestNode,
+  WindowedHealthMetrics,
 } from './types';
 
 const DAY_IN_MS = 24 * 60 * 60 * 1000;
@@ -121,16 +128,162 @@ export function computeOpenItemAges(
   return { avgHours: null, p95Hours: p95 };
 }
 
+function toIssueActivity(
+  issue: RawIssueNode,
+  patterns: BotPattern[]
+): IssueActivity {
+  return {
+    createdAt: issue.createdAt,
+    closedAt: issue.closedAt,
+    firstResponseAt:
+      findFirstHumanResponse(issue, issue.comments, patterns)?.createdAt ??
+      null,
+  };
+}
+
+function toPullRequestActivity(
+  pr: RawPullRequestNode,
+  patterns: BotPattern[]
+): PullRequestActivity {
+  return {
+    createdAt: pr.createdAt,
+    closedAt: pr.closedAt,
+    mergedAt: pr.mergedAt,
+    firstReviewAt:
+      findFirstHumanResponse(pr, pr.reviews, patterns)?.createdAt ?? null,
+    contributor: isBotActor(pr.author, patterns)
+      ? null
+      : pr.author?.login ?? null,
+  };
+}
+
+/**
+ * Reduce a snapshot's raw data to the timestamps windowed metrics are built
+ * from, with the label filter and bot patterns already applied. Small enough
+ * to ship to the browser, which can then recompute any window it likes.
+ */
+export function extractHealthActivity(
+  rawData: RawGitHubHealthData,
+  filterConfig: FilterConfig | null,
+  patterns: BotPattern[],
+  snapshotDate: string
+): HealthActivity {
+  return {
+    snapshotDate,
+    coveredSince: new Date(
+      new Date(rawData.fetchedAt).getTime() - FULL_FETCH_WINDOW_MS
+    ).toISOString(),
+    issues: rawData.repository.issues
+      .filter((issue) => matchesLabelFilter(issue.labels, filterConfig))
+      .map((issue) => toIssueActivity(issue, patterns)),
+    pullRequests: rawData.repository.pullRequests
+      .filter((pr) => matchesLabelFilter(pr.labels, filterConfig))
+      .map((pr) => toPullRequestActivity(pr, patterns)),
+  };
+}
+
+/**
+ * Every metric that is a count or duration over "the trailing N days", for
+ * the window ending at `now`. Events after `now` are ignored, so the same
+ * activity can be replayed as of an earlier date.
+ */
+export function computeWindowedMetrics(
+  activity: Pick<HealthActivity, 'issues' | 'pullRequests'>,
+  now: Date,
+  windowDays: number
+): WindowedHealthMetrics {
+  const untilMs = now.getTime();
+  const sinceMs = untilMs - windowDays * DAY_IN_MS;
+  const happenedBy = (iso: string | null): iso is string =>
+    iso !== null && new Date(iso).getTime() <= untilMs;
+  const inWindow = (iso: string | null): iso is string =>
+    happenedBy(iso) && new Date(iso).getTime() >= sinceMs;
+
+  const issuesOpened = activity.issues.filter((i) => inWindow(i.createdAt));
+  const issuesClosed = activity.issues.filter((i) => inWindow(i.closedAt));
+  const prsOpened = activity.pullRequests.filter((p) => inWindow(p.createdAt));
+  const prsMerged = activity.pullRequests.filter((p) => inWindow(p.mergedAt));
+  const prsClosedUnmerged = activity.pullRequests.filter(
+    (pr) => !pr.mergedAt && inWindow(pr.closedAt)
+  );
+
+  const issueClose = summarizeDurations(
+    issuesClosed.map((issue) =>
+      hoursBetween(issue.createdAt, issue.closedAt as string)
+    )
+  );
+  const prMerge = summarizeDurations(
+    prsMerged.map((pr) => hoursBetween(pr.createdAt, pr.mergedAt as string))
+  );
+  const issueFirstResponse = summarizeDurations(
+    issuesOpened.flatMap((issue) =>
+      happenedBy(issue.firstResponseAt)
+        ? [hoursBetween(issue.createdAt, issue.firstResponseAt)]
+        : []
+    )
+  );
+  const prFirstReview = summarizeDurations(
+    prsOpened.flatMap((pr) =>
+      happenedBy(pr.firstReviewAt)
+        ? [hoursBetween(pr.createdAt, pr.firstReviewAt)]
+        : []
+    )
+  );
+
+  const contributors = new Set(
+    prsMerged.flatMap((pr) => (pr.contributor ? [pr.contributor] : []))
+  );
+
+  return {
+    issuesOpened: issuesOpened.length,
+    issuesClosed: issuesClosed.length,
+    prsOpened: prsOpened.length,
+    prsMerged: prsMerged.length,
+    prsClosedUnmerged: prsClosedUnmerged.length,
+    activeContributors: contributors.size,
+    medianIssueFirstResponseHours: issueFirstResponse.medianHours,
+    avgIssueCloseHours: issueClose.avgHours,
+    medianIssueCloseHours: issueClose.medianHours,
+    p95IssueCloseHours: issueClose.p95Hours,
+    medianPrFirstReviewHours: prFirstReview.medianHours,
+    avgPrMergeHours: prMerge.avgHours,
+    medianPrMergeHours: prMerge.medianHours,
+    p95PrMergeHours: prMerge.p95Hours,
+  };
+}
+
+/** The instant a snapshot dated `snapshotDate` is taken to describe. */
+export function endOfSnapshotDay(snapshotDate: string): Date {
+  return new Date(`${snapshotDate}T23:59:59.000Z`);
+}
+
+/**
+ * Windowed metrics as of an earlier (or the same) snapshot date, replayed
+ * from `activity`. Null when the activity cannot answer: the date is after
+ * the snapshot it came from, or the window starts before its coverage.
+ *
+ * A replay sees items as they are now, so one reopened or relabelled since
+ * that date can differ from what a snapshot taken then would have counted.
+ */
+export function deriveWindowedMetrics(
+  activity: HealthActivity,
+  snapshotDate: string,
+  windowDays: number
+): WindowedHealthMetrics | null {
+  if (snapshotDate > activity.snapshotDate) return null;
+  const now = endOfSnapshotDay(snapshotDate);
+  const windowStartMs = now.getTime() - windowDays * DAY_IN_MS;
+  if (windowStartMs < new Date(activity.coveredSince).getTime()) return null;
+  return computeWindowedMetrics(activity, now, windowDays);
+}
+
 export function computeHealthMetrics(
   rawData: RawGitHubHealthData,
   filterConfig: FilterConfig | null,
   patterns: BotPattern[],
   now = new Date()
 ): ComputedHealthMetrics {
-  const sinceMs = now.getTime() - 30 * DAY_IN_MS;
   const staleCutoff = now.getTime() - 90 * DAY_IN_MS;
-  const inWindow = (iso: string | null): iso is string =>
-    iso !== null && new Date(iso).getTime() >= sinceMs;
 
   const issues = rawData.repository.issues.filter((issue) =>
     matchesLabelFilter(issue.labels, filterConfig)
@@ -139,12 +292,13 @@ export function computeHealthMetrics(
     matchesLabelFilter(pr.labels, filterConfig)
   );
 
-  const issuesOpened = issues.filter((issue) => inWindow(issue.createdAt));
-  const issuesClosed = issues.filter((issue) => inWindow(issue.closedAt));
-  const prsOpened = prs.filter((pr) => inWindow(pr.createdAt));
-  const prsMerged = prs.filter((pr) => inWindow(pr.mergedAt));
-  const prsClosedUnmerged = prs.filter(
-    (pr) => !pr.mergedAt && inWindow(pr.closedAt)
+  const windowed = computeWindowedMetrics(
+    {
+      issues: issues.map((issue) => toIssueActivity(issue, patterns)),
+      pullRequests: prs.map((pr) => toPullRequestActivity(pr, patterns)),
+    },
+    now,
+    30
   );
 
   const staleIssuesCount = issues.filter(
@@ -158,30 +312,6 @@ export function computeHealthMetrics(
       new Date(pr.updatedAt).getTime() < staleCutoff
   ).length;
 
-  const issueClose = summarizeDurations(
-    issuesClosed.map((issue) =>
-      hoursBetween(issue.createdAt, issue.closedAt as string)
-    )
-  );
-  const prMerge = summarizeDurations(
-    prsMerged.map((pr) => hoursBetween(pr.createdAt, pr.mergedAt as string))
-  );
-
-  const issueFirstResponseHours = issuesOpened.flatMap((issue) => {
-    const response = findFirstHumanResponse(issue, issue.comments, patterns);
-    return response ? [hoursBetween(issue.createdAt, response.createdAt)] : [];
-  });
-  const prFirstReviewHours = prsOpened.flatMap((pr) => {
-    const review = findFirstHumanResponse(pr, pr.reviews, patterns);
-    return review ? [hoursBetween(pr.createdAt, review.createdAt)] : [];
-  });
-
-  const contributors = new Set(
-    prsMerged
-      .filter((pr) => !isBotActor(pr.author, patterns))
-      .map((pr) => pr.author?.login as string)
-  );
-
   const issueAge = computeOpenItemAges(
     rawData.repository.openIssues,
     filterConfig,
@@ -194,27 +324,25 @@ export function computeHealthMetrics(
   );
 
   return {
-    issuesOpened30d: issuesOpened.length,
-    issuesClosed30d: issuesClosed.length,
-    prsOpened30d: prsOpened.length,
-    prsMerged30d: prsMerged.length,
-    prsClosedUnmerged30d: prsClosedUnmerged.length,
-    medianIssueFirstResponseHours: summarizeDurations(issueFirstResponseHours)
-      .medianHours,
-    medianIssueCloseHours: issueClose.medianHours,
-    medianPrFirstReviewHours:
-      summarizeDurations(prFirstReviewHours).medianHours,
-    medianPrMergeHours: prMerge.medianHours,
-    activeContributors30d: contributors.size,
+    issuesOpened30d: windowed.issuesOpened,
+    issuesClosed30d: windowed.issuesClosed,
+    prsOpened30d: windowed.prsOpened,
+    prsMerged30d: windowed.prsMerged,
+    prsClosedUnmerged30d: windowed.prsClosedUnmerged,
+    medianIssueFirstResponseHours: windowed.medianIssueFirstResponseHours,
+    medianIssueCloseHours: windowed.medianIssueCloseHours,
+    medianPrFirstReviewHours: windowed.medianPrFirstReviewHours,
+    medianPrMergeHours: windowed.medianPrMergeHours,
+    activeContributors30d: windowed.activeContributors,
     staleIssuesCount,
     stalePrsCount,
     openIssuesCount: 0,
     openPullRequestsCount: 0,
     starsCount: 0,
-    avgIssueCloseHours: issueClose.avgHours,
-    p95IssueCloseHours: issueClose.p95Hours,
-    avgPrMergeHours: prMerge.avgHours,
-    p95PrMergeHours: prMerge.p95Hours,
+    avgIssueCloseHours: windowed.avgIssueCloseHours,
+    p95IssueCloseHours: windowed.p95IssueCloseHours,
+    avgPrMergeHours: windowed.avgPrMergeHours,
+    p95PrMergeHours: windowed.p95PrMergeHours,
     avgIssueAgeHours: issueAge.avgHours,
     p95IssueAgeHours: issueAge.p95Hours,
     avgPrAgeHours: prAge.avgHours,

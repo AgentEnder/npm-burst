@@ -16,7 +16,11 @@ import {
   readPackageDataCache,
   writePackageDataCache,
 } from '../utils/package-data-cache';
-import type { MigrationTimeWindow, TimeWindow } from '../utils/time-window';
+import type {
+  HealthWindow,
+  MigrationTimeWindow,
+  TimeWindow,
+} from '../utils/time-window';
 import {
   listenForURLChanges,
   readInitialStateFromURL,
@@ -133,6 +137,7 @@ export interface AppState extends UrlViewState {
   setLifecycleThreshold: (v: number) => void;
   setLifecycleShowOnlySnapshotted: (v: boolean) => void;
   setLifecycleMinPeak: (v: number) => void;
+  setHealthWindow: (v: HealthWindow) => void;
   /** Apply state parsed from the query string, e.g. after back/forward. */
   applyURLState: (state: Partial<UrlViewState>) => void;
 
@@ -238,6 +243,7 @@ export const appStore = createStore<AppState>((set, get) => ({
   lifecycleThreshold: 50,
   lifecycleShowOnlySnapshotted: false,
   lifecycleMinPeak: 0,
+  healthWindow: '30d',
 
   // Query-string state overrides the defaults above.
   ...initialURL,
@@ -398,6 +404,7 @@ export const appStore = createStore<AppState>((set, get) => ({
   setLifecycleShowOnlySnapshotted: (v) =>
     set({ lifecycleShowOnlySnapshotted: v }),
   setLifecycleMinPeak: (v) => set({ lifecycleMinPeak: v }),
+  setHealthWindow: (v) => set({ healthWindow: v }),
 
   applyURLState: (state) => {
     const { snapshots } = get();
