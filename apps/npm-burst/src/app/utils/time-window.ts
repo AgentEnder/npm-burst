@@ -1,6 +1,8 @@
 export type TimeWindow = '30d' | '90d' | '6mo' | '1y' | 'all';
 export type MigrationTimeWindow = '90d' | '180d' | '1y' | 'all';
 export type MigrationGranularity = 'major' | 'minor' | 'patch';
+/** Trailing window the Health tab's activity metrics cover. */
+export type HealthWindow = '30d' | '7d';
 
 export const MIGRATION_GRANULARITY_OPTIONS = [
   { value: 'major' as const, label: 'Major' },
@@ -21,6 +23,11 @@ export const MIGRATION_WINDOW_OPTIONS = [
   { value: '180d' as const, label: '180d' },
   { value: '1y' as const, label: '1y' },
   { value: 'all' as const, label: 'All' },
+] as const;
+
+export const HEALTH_WINDOW_OPTIONS = [
+  { value: '30d' as const, label: '30 days', days: 30 as const },
+  { value: '7d' as const, label: '7 days', days: 7 as const },
 ] as const;
 
 /**

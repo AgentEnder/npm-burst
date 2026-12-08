@@ -14,16 +14,25 @@ import { scaleLinear } from '@tanstack/charts/scales/linear';
 import { scalePoint } from '@tanstack/charts/scales/point';
 import { tooltip } from '@tanstack/charts/tooltip';
 import { createPortal } from 'react-dom';
-import type { HealthMetricSeriesPoint } from '@npm-burst/github-data-access';
 import type { PackageHealthResponse } from '../../server/functions/health.telefunc';
 import {
   onGetHealthMetricSource,
   type HealthMetricKey,
+  type HealthWindowDays,
   type MetricSourceData,
 } from '../../server/functions/health-source.telefunc';
 import { useSafeAuth } from '../context/auth-context';
+import {
+  useHealthActivity,
+  type HealthActivityState,
+} from '../hooks/use-health-activity';
 import { useHealthRefresh } from '../hooks/use-health-refresh';
 import { useWarningToast } from '../hooks/use-warning-toast';
+import {
+  buildHealthReportPoints,
+  type HealthReportPoint,
+} from '../utils/health-window';
+import { HEALTH_WINDOW_OPTIONS, type HealthWindow } from '../utils/time-window';
 import { HealthEmptyState } from './health-empty-state';
 import { HealthEmptyShell } from './health-empty-shell';
 import { Popover } from './popover';
@@ -35,7 +44,7 @@ interface MetricVariant {
   label: string;
   /** Shown in the expanded chart meta for this variant. */
   hint: string;
-  getValue: (point: HealthMetricSeriesPoint) => number | null;
+  getValue: (point: HealthReportPoint) => number | null;
   formatValue: (value: number | null) => string;
   /**
    * Line colour. Follows the statistic, never the slot, so the same stat is
@@ -60,6 +69,8 @@ interface MetricDefinition {
   hint: string;
   /** First is the default; a toggle renders when there is more than one. */
   variants: MetricVariant[];
+  /** Covers a trailing window, so it follows the report's window toggle. */
+  windowed?: boolean;
 }
 
 interface MetricSection {
@@ -92,8 +103,9 @@ function countMetric(
   key: HealthMetricKey,
   label: string,
   hint: string,
-  getValue: (point: HealthMetricSeriesPoint) => number | null,
-  formatValue: (value: number | null) => string = (value) => `${value ?? 0}`
+  getValue: (point: HealthReportPoint) => number | null,
+  formatValue: (value: number | null) => string = (value) =>
+    value === null ? 'n/a' : `${value}`
 ): MetricDefinition {
   return {
     key,
@@ -110,7 +122,7 @@ function cumulativeMetric(
   key: HealthMetricKey,
   label: string,
   hint: string,
-  getValue: (point: HealthMetricSeriesPoint) => number | null
+  getValue: (point: HealthReportPoint) => number | null
 ): MetricDefinition {
   return {
     key,
@@ -143,9 +155,9 @@ function durationMetric(
   label: string,
   hint: string,
   stats: {
-    avg?: (point: HealthMetricSeriesPoint) => number | null;
-    median?: (point: HealthMetricSeriesPoint) => number | null;
-    p95?: (point: HealthMetricSeriesPoint) => number | null;
+    avg?: (point: HealthReportPoint) => number | null;
+    median?: (point: HealthReportPoint) => number | null;
+    p95?: (point: HealthReportPoint) => number | null;
   }
 ): MetricDefinition {
   const variants: MetricVariant[] = [];
@@ -182,149 +194,188 @@ function durationMetric(
   return { key, label, hint, variants };
 }
 
-const SECTIONS: MetricSection[] = [
-  {
-    title: 'Issues',
-    metrics: [
-      countMetric(
-        'issuesOpened30d',
-        'Issues Opened',
-        'Created in the trailing 30-day window',
-        (point) => point.issuesOpened30d
-      ),
-      countMetric(
-        'issuesClosed30d',
-        'Issues Closed',
-        'Closed in the trailing 30-day window',
-        (point) => point.issuesClosed30d
-      ),
-      countMetric(
-        'openCloseRatio',
-        'Close/Open Ratio',
-        'Above 1.0 means open issues went down; below 1.0 means more were opened than closed',
-        (point) =>
-          point.issuesOpened30d > 0
-            ? point.issuesClosed30d / point.issuesOpened30d
-            : null,
-        (value) => (value === null ? 'n/a' : `${value.toFixed(2)}x`)
-      ),
-      cumulativeMetric(
-        'openIssuesCount',
-        'Open Issues',
-        'Total open issues on the repository',
-        (point) => point.openIssuesCount
-      ),
-      countMetric(
-        'staleIssuesCount',
-        'Stale Issues',
-        'Open issues inactive for more than 90 days',
-        (point) => point.staleIssuesCount
-      ),
-      durationMetric(
-        'issueBacklogAge',
-        'Issue Backlog Age',
-        'How long currently-open issues have been open',
-        {
-          avg: (point) => point.avgIssueAgeHours,
-          p95: (point) => point.p95IssueAgeHours,
-        }
-      ),
-      durationMetric(
-        'issueResolutionTime',
-        'Issue Resolution Time',
-        'Time from opening to closing, for issues closed in the trailing 30 days',
-        {
-          avg: (point) => point.avgIssueCloseHours,
-          median: (point) => point.medianIssueCloseHours,
-          p95: (point) => point.p95IssueCloseHours,
-        }
-      ),
-      durationMetric(
-        'issueFirstResponse',
-        'Issue First Response',
-        'Median time to the first comment from someone other than the author, for issues opened in the trailing 30 days',
-        { median: (point) => point.medianIssueFirstResponseHours }
-      ),
-    ],
-  },
-  {
-    title: 'Pull Requests',
-    metrics: [
-      countMetric(
-        'prsOpened30d',
-        'PRs Opened',
-        'Opened in the trailing 30-day window',
-        (point) => point.prsOpened30d
-      ),
-      countMetric(
-        'prsMerged30d',
-        'PRs Merged',
-        'Merged in the trailing 30-day window',
-        (point) => point.prsMerged30d
-      ),
-      countMetric(
-        'prsClosedUnmerged30d',
-        'PRs Closed Unmerged',
-        'Closed without merge in the trailing 30-day window',
-        (point) => point.prsClosedUnmerged30d
-      ),
-      cumulativeMetric(
-        'openPullRequestsCount',
-        'Open PRs',
-        'Total open pull requests on the repository',
-        (point) => point.openPullRequestsCount
-      ),
-      countMetric(
-        'stalePrsCount',
-        'Stale PRs',
-        'Open pull requests inactive for more than 90 days',
-        (point) => point.stalePrsCount
-      ),
-      durationMetric(
-        'prBacklogAge',
-        'PR Backlog Age',
-        'How long currently-open pull requests have been open',
-        {
-          avg: (point) => point.avgPrAgeHours,
-          p95: (point) => point.p95PrAgeHours,
-        }
-      ),
-      durationMetric(
-        'prMergeTime',
-        'PR Merge Time',
-        'Time from opening to merging, for pull requests merged in the trailing 30 days',
-        {
-          avg: (point) => point.avgPrMergeHours,
-          median: (point) => point.medianPrMergeHours,
-          p95: (point) => point.p95PrMergeHours,
-        }
-      ),
-      durationMetric(
-        'prFirstReview',
-        'PR First Review',
-        'Median time to the first review from someone other than the author, for pull requests opened in the trailing 30 days',
-        { median: (point) => point.medianPrFirstReviewHours }
-      ),
-    ],
-  },
-  {
-    title: 'Other',
-    metrics: [
-      cumulativeMetric(
-        'starsCount',
-        'Stars',
-        'Total stargazers on the repository',
-        (point) => point.starsCount
-      ),
-      countMetric(
-        'activeContributors30d',
-        'Active Contributors',
-        'Distinct people whose PRs merged in the trailing 30 days',
-        (point) => point.activeContributors30d
-      ),
-    ],
-  },
-];
+function windowed(metric: MetricDefinition): MetricDefinition {
+  return { ...metric, windowed: true };
+}
+
+function buildSections(days: HealthWindowDays): MetricSection[] {
+  return [
+    {
+      title: 'Issues',
+      metrics: [
+        windowed(
+          countMetric(
+            'issuesOpened30d',
+            'Issues Opened',
+            `Created in the trailing ${days}-day window`,
+            (point) => point.windowed?.issuesOpened ?? null
+          )
+        ),
+        windowed(
+          countMetric(
+            'issuesClosed30d',
+            'Issues Closed',
+            `Closed in the trailing ${days}-day window`,
+            (point) => point.windowed?.issuesClosed ?? null
+          )
+        ),
+        windowed(
+          countMetric(
+            'openCloseRatio',
+            'Close/Open Ratio',
+            'Above 1.0 means open issues went down; below 1.0 means more were opened than closed',
+            (point) =>
+              point.windowed && point.windowed.issuesOpened > 0
+                ? point.windowed.issuesClosed / point.windowed.issuesOpened
+                : null,
+            (value) => (value === null ? 'n/a' : `${value.toFixed(2)}x`)
+          )
+        ),
+        cumulativeMetric(
+          'openIssuesCount',
+          'Open Issues',
+          'Total open issues on the repository',
+          (point) => point.snapshot.openIssuesCount
+        ),
+        countMetric(
+          'staleIssuesCount',
+          'Stale Issues',
+          'Open issues inactive for more than 90 days',
+          (point) => point.snapshot.staleIssuesCount
+        ),
+        durationMetric(
+          'issueBacklogAge',
+          'Issue Backlog Age',
+          'How long currently-open issues have been open',
+          {
+            avg: (point) => point.snapshot.avgIssueAgeHours,
+            p95: (point) => point.snapshot.p95IssueAgeHours,
+          }
+        ),
+        windowed(
+          durationMetric(
+            'issueResolutionTime',
+            'Issue Resolution Time',
+            `Time from opening to closing, for issues closed in the trailing ${days} days`,
+            {
+              avg: (point) => point.windowed?.avgIssueCloseHours ?? null,
+              median: (point) => point.windowed?.medianIssueCloseHours ?? null,
+              p95: (point) => point.windowed?.p95IssueCloseHours ?? null,
+            }
+          )
+        ),
+        windowed(
+          durationMetric(
+            'issueFirstResponse',
+            'Issue First Response',
+            `Median time to the first comment from someone other than the author, for issues opened in the trailing ${days} days`,
+            {
+              median: (point) =>
+                point.windowed?.medianIssueFirstResponseHours ?? null,
+            }
+          )
+        ),
+      ],
+    },
+    {
+      title: 'Pull Requests',
+      metrics: [
+        windowed(
+          countMetric(
+            'prsOpened30d',
+            'PRs Opened',
+            `Opened in the trailing ${days}-day window`,
+            (point) => point.windowed?.prsOpened ?? null
+          )
+        ),
+        windowed(
+          countMetric(
+            'prsMerged30d',
+            'PRs Merged',
+            `Merged in the trailing ${days}-day window`,
+            (point) => point.windowed?.prsMerged ?? null
+          )
+        ),
+        windowed(
+          countMetric(
+            'prsClosedUnmerged30d',
+            'PRs Closed Unmerged',
+            `Closed without merge in the trailing ${days}-day window`,
+            (point) => point.windowed?.prsClosedUnmerged ?? null
+          )
+        ),
+        cumulativeMetric(
+          'openPullRequestsCount',
+          'Open PRs',
+          'Total open pull requests on the repository',
+          (point) => point.snapshot.openPullRequestsCount
+        ),
+        countMetric(
+          'stalePrsCount',
+          'Stale PRs',
+          'Open pull requests inactive for more than 90 days',
+          (point) => point.snapshot.stalePrsCount
+        ),
+        durationMetric(
+          'prBacklogAge',
+          'PR Backlog Age',
+          'How long currently-open pull requests have been open',
+          {
+            avg: (point) => point.snapshot.avgPrAgeHours,
+            p95: (point) => point.snapshot.p95PrAgeHours,
+          }
+        ),
+        windowed(
+          durationMetric(
+            'prMergeTime',
+            'PR Merge Time',
+            `Time from opening to merging, for pull requests merged in the trailing ${days} days`,
+            {
+              avg: (point) => point.windowed?.avgPrMergeHours ?? null,
+              median: (point) => point.windowed?.medianPrMergeHours ?? null,
+              p95: (point) => point.windowed?.p95PrMergeHours ?? null,
+            }
+          )
+        ),
+        windowed(
+          durationMetric(
+            'prFirstReview',
+            'PR First Review',
+            `Median time to the first review from someone other than the author, for pull requests opened in the trailing ${days} days`,
+            {
+              median: (point) =>
+                point.windowed?.medianPrFirstReviewHours ?? null,
+            }
+          )
+        ),
+      ],
+    },
+    {
+      title: 'Other',
+      metrics: [
+        cumulativeMetric(
+          'starsCount',
+          'Stars',
+          'Total stargazers on the repository',
+          (point) => point.snapshot.starsCount
+        ),
+        windowed(
+          countMetric(
+            'activeContributors30d',
+            'Active Contributors',
+            `Distinct people whose PRs merged in the trailing ${days} days`,
+            (point) => point.windowed?.activeContributors ?? null
+          )
+        ),
+      ],
+    },
+  ];
+}
+
+const SECTIONS: Record<HealthWindow, MetricSection[]> = {
+  '30d': buildSections(30),
+  '7d': buildSections(7),
+};
 
 function formatDate(value: string): string {
   return new Date(`${value}T00:00:00`).toLocaleDateString(undefined, {
@@ -335,7 +386,7 @@ function formatDate(value: string): string {
 }
 
 interface SeriesPoint {
-  point: HealthMetricSeriesPoint;
+  point: HealthReportPoint;
   value: number;
 }
 
@@ -344,7 +395,7 @@ interface SeriesPoint {
  * not be computed) for a snapshot is left out rather than drawn as a cliff.
  */
 function getSeries(
-  points: HealthMetricSeriesPoint[],
+  points: HealthReportPoint[],
   variant: MetricVariant
 ): SeriesPoint[] {
   const present: SeriesPoint[] = [];
@@ -365,7 +416,7 @@ function getSeries(
 }
 
 function getHeadlineValue(
-  points: HealthMetricSeriesPoint[],
+  points: HealthReportPoint[],
   variant: MetricVariant
 ): number | null {
   const latest = points[points.length - 1];
@@ -382,7 +433,7 @@ function Sparkline({
   points,
   variant,
 }: {
-  points: HealthMetricSeriesPoint[];
+  points: HealthReportPoint[];
   variant: MetricVariant;
 }) {
   const definition = useMemo(() => {
@@ -460,7 +511,7 @@ function FullChart({
   selected,
   onSelect,
 }: {
-  points: HealthMetricSeriesPoint[];
+  points: HealthReportPoint[];
   metric: MetricDefinition;
   selected: MetricVariant;
   onSelect: (variantId: string) => void;
@@ -803,27 +854,54 @@ function SourceDataContent({
   return <div className={styles.sourceJson}>{renderJsonNode(sourceData)}</div>;
 }
 
+/** Shown in place of a value that is still being derived. */
+const PENDING_VALUE = '…';
+
+interface SourceRequest {
+  windowDays: HealthWindowDays;
+  status: 'loading' | 'ready' | 'error';
+  data: MetricSourceData | null;
+}
+
 function MetricRow({
   metric,
   points,
   packageName,
+  windowDays,
+  pending,
 }: {
   metric: MetricDefinition;
-  points: HealthMetricSeriesPoint[];
+  points: HealthReportPoint[];
   packageName: string;
+  /** Window a windowed metric covers; ignored by point-in-time ones. */
+  windowDays: HealthWindowDays;
+  /** The points for this row's window are still loading. */
+  pending: boolean;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [variantId, setVariantId] = useState(metric.variants[0].id);
   const [showSourceModal, setShowSourceModal] = useState(false);
-  const [sourceLoading, setSourceLoading] = useState(false);
-  const [sourceData, setSourceData] = useState<MetricSourceData | null>(null);
-  const [sourceError, setSourceError] = useState<string | null>(null);
+  const [sourceRequest, setSourceRequest] = useState<SourceRequest | null>(
+    null
+  );
   const latest = points[points.length - 1];
   const variant =
     metric.variants.find((candidate) => candidate.id === variantId) ??
     metric.variants[0];
   const showToggle = metric.variants.length > 1;
-  const headlineValue = variant.formatValue(getHeadlineValue(points, variant));
+  const headlineValue = pending
+    ? PENDING_VALUE
+    : variant.formatValue(getHeadlineValue(points, variant));
+
+  // Source data is per window, so what was loaded for one is not shown for
+  // the other.
+  const sourceWindow: HealthWindowDays = metric.windowed ? windowDays : 30;
+  const source =
+    sourceRequest?.windowDays === sourceWindow ? sourceRequest : null;
+  const sourceLoading = source?.status === 'loading';
+  const sourceError =
+    source?.status === 'error' ? 'Failed to load source data.' : null;
+  const sourceData = source?.data ?? null;
 
   useEffect(() => {
     if (!showSourceModal) return;
@@ -842,15 +920,28 @@ function MetricRow({
     setShowSourceModal(true);
     if (sourceData || sourceLoading) return;
 
-    setSourceLoading(true);
-    setSourceError(null);
+    const settle = (settled: Pick<SourceRequest, 'status' | 'data'>) =>
+      setSourceRequest((current) =>
+        current?.windowDays === sourceWindow && current.status === 'loading'
+          ? { windowDays: sourceWindow, ...settled }
+          : current
+      );
+    setSourceRequest({
+      windowDays: sourceWindow,
+      status: 'loading',
+      data: null,
+    });
     try {
-      const source = await onGetHealthMetricSource(packageName, metric.key);
-      setSourceData(source);
+      settle({
+        status: 'ready',
+        data: await onGetHealthMetricSource(
+          packageName,
+          metric.key,
+          sourceWindow
+        ),
+      });
     } catch {
-      setSourceError('Failed to load source data.');
-    } finally {
-      setSourceLoading(false);
+      settle({ status: 'error', data: null });
     }
   };
 
@@ -867,7 +958,12 @@ function MetricRow({
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement('a');
     anchor.href = url;
-    anchor.download = `${packageName}-${metric.key}-source.json`;
+    // Windowed keys end in `30d` for historical reasons; name the file after
+    // the window the data actually covers.
+    const fileKey = metric.windowed
+      ? `${metric.key.replace(/30d$/, '')}-${sourceWindow}d`
+      : metric.key;
+    anchor.download = `${packageName}-${fileKey}-source.json`;
     anchor.click();
     URL.revokeObjectURL(url);
   };
@@ -892,7 +988,9 @@ function MetricRow({
           <span className={styles.metricName}>{metric.label}</span>
           <span className={styles.metricHint}>{metric.hint}</span>
         </div>
-        <div className={styles.metricValue}>{headlineValue}</div>
+        <div className={styles.metricValue} aria-busy={pending || undefined}>
+          {headlineValue}
+        </div>
         <div className={styles.sparklineCell}>
           {showToggle ? (
             <div
@@ -965,6 +1063,9 @@ function MetricRow({
                     <p className={styles.modalMeta}>
                       Latest snapshot:{' '}
                       {latest ? formatDate(latest.snapshotDate) : 'n/a'}
+                      {metric.windowed
+                        ? ` · trailing ${sourceWindow} days`
+                        : null}
                     </p>
                   </div>
                   <button
@@ -1010,12 +1111,64 @@ function MetricRow({
   );
 }
 
+/** What the toolbar says about where the selected window's numbers come from. */
+function describeWindow(
+  windowDays: HealthWindowDays,
+  activity: HealthActivityState,
+  points: HealthReportPoint[]
+): string {
+  if (windowDays === 30) {
+    return 'Activity metrics cover the trailing 30 days.';
+  }
+  if (activity.status === 'error') {
+    return `Couldn't load the source data that ${windowDays}-day metrics are derived from.`;
+  }
+  if (activity.status !== 'ready') {
+    return `Deriving ${windowDays}-day metrics from the latest snapshot…`;
+  }
+  const firstDerived = points.find((point) => point.windowed !== null);
+  if (!firstDerived) {
+    return `The latest snapshot has no source data to derive ${windowDays}-day metrics from.`;
+  }
+  const base = `Activity metrics cover the trailing ${windowDays} days, derived from the latest snapshot's source data.`;
+  return firstDerived === points[0]
+    ? base
+    : `${base} That data reaches back to ${formatDate(
+        firstDerived.snapshotDate
+      )}.`;
+}
+
 export function HealthReport({
   health,
+  healthWindow = '30d',
+  onHealthWindowChange,
 }: {
   health: PackageHealthResponse | null;
+  /** Trailing window for the activity metrics. */
+  healthWindow?: HealthWindow;
+  onHealthWindowChange?: (healthWindow: HealthWindow) => void;
 }) {
   const hasSnapshots = (health?.snapshots.length ?? 0) > 0;
+  const windowDays =
+    HEALTH_WINDOW_OPTIONS.find(({ value }) => value === healthWindow)?.days ??
+    30;
+  // Only the 30-day window is stored; anything else is derived here from the
+  // latest snapshot's activity, fetched the first time it is asked for.
+  const activity = useHealthActivity(
+    health?.packageName ?? null,
+    health?.lastRefreshedAt ?? null,
+    windowDays !== 30 && hasSnapshots
+  );
+  const snapshots = health?.snapshots;
+  const points = useMemo(
+    () =>
+      buildHealthReportPoints(snapshots ?? [], windowDays, activity.activity),
+    [snapshots, windowDays, activity.activity]
+  );
+  const windowPending = activity.status === 'loading';
+  const latestWindowed = points[points.length - 1]?.windowed ?? null;
+  const throughputValue = (value: number | undefined) =>
+    windowPending ? PENDING_VALUE : value ?? 'n/a';
   const warningMessage =
     health && health.warnings.length > 0
       ? 'Some GitHub or npm data could not be loaded, so this report may be partial.'
@@ -1116,6 +1269,32 @@ export function HealthReport({
       {warningMessage ? (
         <div className={styles.warningBanner}>{warningMessage}</div>
       ) : null}
+      <div className={styles.toolbar}>
+        <div
+          className={styles.modeToggle}
+          role="group"
+          aria-label="Activity window"
+        >
+          {HEALTH_WINDOW_OPTIONS.map((option) => (
+            <button
+              key={option.value}
+              type="button"
+              className={`${styles.modeToggleButton} ${
+                option.value === healthWindow
+                  ? styles.modeToggleButtonActive
+                  : ''
+              }`}
+              aria-pressed={option.value === healthWindow}
+              onClick={() => onHealthWindowChange?.(option.value)}
+            >
+              {option.label}
+            </button>
+          ))}
+        </div>
+        <span className={styles.toolbarNote} aria-live="polite">
+          {describeWindow(windowDays, activity, points)}
+        </span>
+      </div>
       <div className={styles.summaryGrid}>
         <div className={styles.summaryCard}>
           <span className={styles.summaryLabel}>Repository</span>
@@ -1138,51 +1317,35 @@ export function HealthReport({
         </div>
         <div className={styles.summaryCard}>
           <span className={styles.summaryLabel}>Issue Throughput</span>
-          {health.snapshots.length > 0 ? (
-            <span
-              className={`${styles.summaryValue} ${styles.summaryFraction}`}
+          <span className={`${styles.summaryValue} ${styles.summaryFraction}`}>
+            <Popover
+              content={`Issues closed in the trailing ${windowDays} days.`}
+              trigger="hover"
+              position="below"
             >
-              <Popover
-                content="Issues closed in the trailing 30 days."
-                trigger="hover"
-                position="below"
+              <span
+                className={styles.summaryIconStat}
+                aria-label={`Issues closed in the trailing ${windowDays} days`}
               >
-                <span
-                  className={styles.summaryIconStat}
-                  aria-label="Issues closed in the trailing 30 days"
-                >
-                  <ArrowDownCircle size={18} />
-                  <span>
-                    {
-                      health.snapshots[health.snapshots.length - 1]
-                        .issuesClosed30d
-                    }
-                  </span>
-                </span>
-              </Popover>
-              <span className={styles.summaryDivider}>/</span>
-              <Popover
-                content="Issues opened in the trailing 30 days."
-                trigger="hover"
-                position="below"
+                <ArrowDownCircle size={18} />
+                <span>{throughputValue(latestWindowed?.issuesClosed)}</span>
+              </span>
+            </Popover>
+            <span className={styles.summaryDivider}>/</span>
+            <Popover
+              content={`Issues opened in the trailing ${windowDays} days.`}
+              trigger="hover"
+              position="below"
+            >
+              <span
+                className={styles.summaryIconStat}
+                aria-label={`Issues opened in the trailing ${windowDays} days`}
               >
-                <span
-                  className={styles.summaryIconStat}
-                  aria-label="Issues opened in the trailing 30 days"
-                >
-                  <ArrowUpCircle size={18} />
-                  <span>
-                    {
-                      health.snapshots[health.snapshots.length - 1]
-                        .issuesOpened30d
-                    }
-                  </span>
-                </span>
-              </Popover>
-            </span>
-          ) : (
-            <span className={styles.summaryValue}>n/a</span>
-          )}
+                <ArrowUpCircle size={18} />
+                <span>{throughputValue(latestWindowed?.issuesOpened)}</span>
+              </span>
+            </Popover>
+          </span>
         </div>
         <div className={styles.summaryCard}>
           <span className={styles.summaryLabel}>Stale Issues</span>
@@ -1223,7 +1386,7 @@ export function HealthReport({
           </span>
         </div>
       </div>
-      {SECTIONS.map((section) => (
+      {SECTIONS[healthWindow].map((section) => (
         <section key={section.title} className={styles.section}>
           <h3 className={styles.sectionTitle}>{section.title}</h3>
           <div className={styles.accordion}>
@@ -1231,8 +1394,10 @@ export function HealthReport({
               <MetricRow
                 key={metric.key}
                 metric={metric}
-                points={health.snapshots}
+                points={points}
                 packageName={health.packageName}
+                windowDays={windowDays}
+                pending={metric.windowed === true && windowPending}
               />
             ))}
           </div>

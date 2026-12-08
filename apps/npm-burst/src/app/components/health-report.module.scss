@@ -481,6 +481,27 @@
   color: var(--text-primary);
 }
 
+.toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--spacing-sm) var(--spacing-md);
+  padding: 0 var(--spacing-xs);
+
+  .modeToggle {
+    align-self: center;
+    flex-shrink: 0;
+    font-size: var(--font-size-sm);
+  }
+}
+
+.toolbarNote {
+  flex: 1 1 16rem;
+  color: var(--text-tertiary);
+  font-size: var(--font-size-xs);
+  line-height: 1.4;
+}
+
 .summaryGrid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));

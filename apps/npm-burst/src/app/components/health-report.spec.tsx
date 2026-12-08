@@ -1,5 +1,8 @@
-import { fireEvent, render, within } from '@testing-library/react';
+import { fireEvent, render, waitFor, within } from '@testing-library/react';
+import { useState } from 'react';
+import type { HealthActivity } from '@npm-burst/github-data-access';
 import type { PackageHealthResponse } from '../../server/functions/health.telefunc';
+import type { HealthWindow } from '../utils/time-window';
 import { HealthReport } from './health-report';
 
 const maintainerStatus = vi.fn((_pkg: string) =>
@@ -19,8 +22,14 @@ vi.mock('../../server/functions/health.telefunc', () => ({
   onGetPackageMaintainerStatus: (pkg: string) => maintainerStatus(pkg),
 }));
 
+const metricSource = vi.fn((..._args: unknown[]) => Promise.resolve(null));
+const healthActivity = vi.fn(
+  (_pkg: string): Promise<HealthActivity | null> => Promise.resolve(null)
+);
+
 vi.mock('../../server/functions/health-source.telefunc', () => ({
-  onGetHealthMetricSource: vi.fn(() => Promise.resolve(null)),
+  onGetHealthMetricSource: (...args: unknown[]) => metricSource(...args),
+  onGetHealthActivity: (pkg: string) => healthActivity(pkg),
 }));
 
 vi.mock('../hooks/use-warning-toast', () => ({
@@ -300,6 +309,209 @@ describe('HealthReport', () => {
 
       fireEvent.click(within(row).getByRole('button', { name: 'Δ' }));
       expect(sparkline().querySelector('.ts-chart__rule')).toBeTruthy();
+    });
+  });
+  describe('activity window', () => {
+    const base = buildHealth().snapshots[0];
+    const snapshots = ['2026-05-01', '2026-08-09', '2026-08-16'].map(
+      (snapshotDate) => ({ ...base, snapshotDate })
+    );
+
+    /** Three issues opened in the last week before Aug 16, one of them closed. */
+    const activity: HealthActivity = {
+      snapshotDate: '2026-08-16',
+      coveredSince: '2026-05-17T00:00:00.000Z',
+      issues: [
+        {
+          createdAt: '2026-08-01T00:00:00.000Z',
+          closedAt: null,
+          firstResponseAt: null,
+        },
+        {
+          createdAt: '2026-08-11T00:00:00.000Z',
+          closedAt: '2026-08-12T12:00:00.000Z',
+          firstResponseAt: '2026-08-11T02:00:00.000Z',
+        },
+        {
+          createdAt: '2026-08-14T00:00:00.000Z',
+          closedAt: null,
+          firstResponseAt: null,
+        },
+        {
+          createdAt: '2026-08-15T00:00:00.000Z',
+          closedAt: null,
+          firstResponseAt: null,
+        },
+      ],
+      pullRequests: [],
+    };
+
+    let renders = 0;
+
+    /** Holds the window the way the dashboard's store does. */
+    function Harness({ initial = '30d' }: { initial?: HealthWindow }) {
+      const [healthWindow, setHealthWindow] = useState<HealthWindow>(initial);
+      // A distinct refresh stamp per test keeps the activity cache out of it.
+      const [health] = useState(() =>
+        buildHealth({
+          snapshots,
+          lastRefreshedAt: `2026-08-16T00:00:${String(renders++).padStart(
+            2,
+            '0'
+          )}.000Z`,
+        })
+      );
+      return (
+        <HealthReport
+          health={health}
+          healthWindow={healthWindow}
+          onHealthWindowChange={setHealthWindow}
+        />
+      );
+    }
+
+    function rowOf(utils: ReturnType<typeof render>, label: string) {
+      return utils.getByText(label).closest('[role="button"]') as HTMLElement;
+    }
+
+    it('shows the stored 30-day metrics without asking for activity', () => {
+      const utils = render(<Harness />);
+      const toggle = utils.getByRole('group', { name: 'Activity window' });
+      expect(
+        within(toggle)
+          .getByRole('button', { name: '30 days' })
+          .getAttribute('aria-pressed')
+      ).toBe('true');
+      expect(
+        within(rowOf(utils, 'Issues Opened')).getByText('10')
+      ).toBeTruthy();
+      expect(
+        utils.getByText('Created in the trailing 30-day window')
+      ).toBeTruthy();
+      expect(healthActivity).not.toHaveBeenCalled();
+    });
+
+    it('derives 7-day metrics from the activity once it is selected', async () => {
+      healthActivity.mockResolvedValueOnce(activity);
+      const utils = render(<Harness />);
+      fireEvent.click(utils.getByRole('button', { name: '7 days' }));
+
+      // Windowed rows wait for the activity; point-in-time rows do not.
+      expect(within(rowOf(utils, 'Issues Opened')).getByText('…')).toBeTruthy();
+      expect(
+        within(rowOf(utils, 'Issue Backlog Age')).getByText('100d')
+      ).toBeTruthy();
+
+      await waitFor(() =>
+        expect(
+          within(rowOf(utils, 'Issues Opened')).getByText('3')
+        ).toBeTruthy()
+      );
+      expect(healthActivity).toHaveBeenCalledTimes(1);
+      expect(healthActivity).toHaveBeenCalledWith('nx');
+      expect(
+        utils.getByText('Created in the trailing 7-day window')
+      ).toBeTruthy();
+      expect(within(rowOf(utils, 'Issues Closed')).getByText('1')).toBeTruthy();
+      expect(
+        within(rowOf(utils, 'Close/Open Ratio')).getByText('0.33x')
+      ).toBeTruthy();
+      // Opened Aug 11, closed 36 hours later.
+      expect(
+        within(rowOf(utils, 'Issue Resolution Time')).getByText('36h')
+      ).toBeTruthy();
+      expect(
+        within(rowOf(utils, 'Issue First Response')).getByText('2.0h')
+      ).toBeTruthy();
+      expect(
+        utils.getByLabelText('Issues opened in the trailing 7 days').textContent
+      ).toBe('3');
+      // The May snapshot is older than the activity reaches.
+      expect(utils.getByText(/reaches back to Aug 9, 2026/)).toBeTruthy();
+    });
+
+    it('charts only the snapshots the activity can reach', async () => {
+      healthActivity.mockResolvedValueOnce(activity);
+      const utils = render(<Harness initial="7d" />);
+      await waitFor(() =>
+        expect(
+          within(rowOf(utils, 'Issues Opened')).getByText('3')
+        ).toBeTruthy()
+      );
+      const rowButton = rowOf(utils, 'Issues Opened');
+      fireEvent.click(rowButton);
+      const chart = within(rowButton.parentElement as HTMLElement).getByRole(
+        'img',
+        { name: 'Issues Opened' }
+      );
+      expect(chart.querySelectorAll('circle[data-ts-key]')).toHaveLength(2);
+    });
+
+    it('goes back to the stored metrics without refetching', async () => {
+      healthActivity.mockResolvedValueOnce(activity);
+      const utils = render(<Harness initial="7d" />);
+      await waitFor(() =>
+        expect(
+          within(rowOf(utils, 'Issues Opened')).getByText('3')
+        ).toBeTruthy()
+      );
+      fireEvent.click(utils.getByRole('button', { name: '30 days' }));
+      expect(
+        within(rowOf(utils, 'Issues Opened')).getByText('10')
+      ).toBeTruthy();
+      fireEvent.click(utils.getByRole('button', { name: '7 days' }));
+      expect(within(rowOf(utils, 'Issues Opened')).getByText('3')).toBeTruthy();
+      expect(healthActivity).toHaveBeenCalledTimes(1);
+    });
+
+    it('says so when the activity cannot be loaded', async () => {
+      healthActivity.mockRejectedValueOnce(new Error('offline'));
+      const utils = render(<Harness initial="7d" />);
+      await waitFor(() =>
+        expect(utils.getByText(/Couldn't load the source data/)).toBeTruthy()
+      );
+      expect(
+        within(rowOf(utils, 'Issues Opened')).getByText('n/a')
+      ).toBeTruthy();
+    });
+
+    it('asks for source data covering the selected window', async () => {
+      healthActivity.mockResolvedValueOnce(activity);
+      const utils = render(<Harness initial="7d" />);
+      await waitFor(() =>
+        expect(
+          within(rowOf(utils, 'Issues Opened')).getByText('3')
+        ).toBeTruthy()
+      );
+
+      const windowedRow = rowOf(utils, 'Issues Opened');
+      fireEvent.click(windowedRow);
+      fireEvent.click(
+        within(windowedRow.parentElement as HTMLElement).getByRole('button', {
+          name: 'View source data',
+        })
+      );
+      expect(metricSource).toHaveBeenLastCalledWith('nx', 'issuesOpened30d', 7);
+      await waitFor(() =>
+        expect(
+          utils.getByText(/^Latest snapshot: .* · trailing 7 days$/)
+        ).toBeTruthy()
+      );
+      fireEvent.keyDown(document, { key: 'Escape' });
+
+      // Backlog age is point-in-time, whatever the window.
+      const backlogRow = rowOf(utils, 'Issue Backlog Age');
+      fireEvent.click(backlogRow);
+      fireEvent.click(
+        within(backlogRow.parentElement as HTMLElement).getByRole('button', {
+          name: 'View source data',
+        })
+      );
+      expect(metricSource).toHaveBeenLastCalledWith(
+        'nx',
+        'issueBacklogAge',
+        30
+      );
     });
   });
 });

@@ -1,7 +1,10 @@
 import {
   canonicalizeFilterConfig,
   computeOpenItemAges,
+  endOfSnapshotDay,
+  extractHealthActivity,
   findFirstHumanResponse,
+  FULL_FETCH_WINDOW_MS,
   hoursBetween,
   isBotActor,
   matchesLabelFilter,
@@ -12,6 +15,7 @@ import {
   type BotPattern,
   type ExternalRepository,
   type FilterConfig,
+  type HealthActivity,
   type HealthMetricSeriesPoint,
   type RawGitHubHealthData,
   type RawOpenItemCollection,
@@ -75,9 +79,29 @@ export type HealthMetricKey =
   | 'starsCount'
   | 'activeContributors30d';
 
+/** Rows whose value is a count or duration over a trailing window. */
+const WINDOWED_METRIC_KEYS: ReadonlySet<HealthMetricKey> = new Set([
+  'issuesOpened30d',
+  'issuesClosed30d',
+  'openCloseRatio',
+  'issueResolutionTime',
+  'issueFirstResponse',
+  'prsOpened30d',
+  'prsMerged30d',
+  'prsClosedUnmerged30d',
+  'prMergeTime',
+  'prFirstReview',
+  'activeContributors30d',
+]);
+
+/** Trailing windows the Health tab can show. 30 is what snapshots store. */
+export type HealthWindowDays = 30 | 7;
+
 export interface MetricSourceData {
   metricKey: HealthMetricKey;
   snapshotDate: string;
+  /** Trailing window the entries cover; absent on point-in-time metrics. */
+  windowDays?: HealthWindowDays;
   repo: { owner: string; name: string };
   summary: Record<string, unknown>;
   entries: Record<string, unknown>[];
@@ -139,10 +163,6 @@ function toMetricPoint(row: {
   };
 }
 
-function getSourceNow(snapshotDate: string): Date {
-  return new Date(`${snapshotDate}T23:59:59.000Z`);
-}
-
 function buildOpenItemSource(
   metricKey: HealthMetricKey,
   snapshotDate: string,
@@ -183,10 +203,11 @@ function buildMetricSourceData(
   repo: { owner: string; name: string },
   rawData: RawGitHubHealthData,
   filterConfig: FilterConfig | null,
-  patterns: BotPattern[]
+  patterns: BotPattern[],
+  windowDays: HealthWindowDays
 ): MetricSourceData {
-  const now = getSourceNow(snapshotDate);
-  const sinceMs = now.getTime() - 30 * DAY_IN_MS;
+  const now = endOfSnapshotDay(snapshotDate);
+  const sinceMs = now.getTime() - windowDays * DAY_IN_MS;
   const staleCutoff = now.getTime() - 90 * DAY_IN_MS;
   const repoUrl = `https://github.com/${repo.owner}/${repo.name}`;
   const issues = rawData.repository.issues.filter((issue) =>
@@ -244,8 +265,8 @@ function buildMetricSourceData(
         snapshotDate,
         repo,
         summary: {
-          issuesOpened30d: opened.length,
-          issuesClosed30d: closed.length,
+          issuesOpened: opened.length,
+          issuesClosed: closed.length,
           ratio:
             opened.length > 0
               ? Number((closed.length / opened.length).toFixed(2))
@@ -744,10 +765,55 @@ export async function getPackageHealthData(
   };
 }
 
+async function loadBotPatterns(db: Kysely<DB>): Promise<BotPattern[]> {
+  const rows = await db
+    .selectFrom('github_bot_patterns')
+    .select(['pattern_type', 'pattern_value'])
+    .execute();
+  return rows.map((row) => ({
+    pattern_type: row.pattern_type as BotPattern['pattern_type'],
+    pattern_value: row.pattern_value,
+  }));
+}
+
+/**
+ * The latest snapshot's issues and pull requests as bare timestamps, for the
+ * browser to derive windows the metrics table does not store.
+ */
+export async function getPackageHealthActivity(
+  db: Kysely<DB>,
+  packageName: string
+): Promise<HealthActivity | null> {
+  const repo = await ensureGitHubRepoForPackage(db, packageName);
+  if (!repo) return null;
+
+  const latestSnapshot = await db
+    .selectFrom('github_health_snapshots')
+    .select(['snapshot_date', 'raw_data'])
+    .where('repo_id', '=', repo.id)
+    .orderBy('snapshot_date', 'desc')
+    .executeTakeFirst();
+  if (!latestSnapshot) return null;
+
+  const [rawData, patterns] = await Promise.all([
+    decompressJson<RawGitHubHealthData>(latestSnapshot.raw_data),
+    loadBotPatterns(db),
+  ]);
+  if (!rawData) return null;
+
+  return extractHealthActivity(
+    rawData,
+    repo.filterConfig,
+    patterns,
+    latestSnapshot.snapshot_date
+  );
+}
+
 export async function getPackageMetricSource(
   db: Kysely<DB>,
   packageName: string,
-  metricKey: HealthMetricKey
+  metricKey: HealthMetricKey,
+  windowDays: HealthWindowDays = 30
 ): Promise<MetricSourceData | null> {
   const repo = await ensureGitHubRepoForPackage(db, packageName);
   if (!repo) return null;
@@ -870,26 +936,23 @@ export async function getPackageMetricSource(
     };
   }
 
-  const [rawData, patternRows] = await Promise.all([
+  const [rawData, patterns] = await Promise.all([
     decompressJson<RawGitHubHealthData>(latestSnapshot.raw_data),
-    db
-      .selectFrom('github_bot_patterns')
-      .select(['pattern_type', 'pattern_value'])
-      .execute(),
+    loadBotPatterns(db),
   ]);
-  const patterns = patternRows.map((row) => ({
-    pattern_type: row.pattern_type as BotPattern['pattern_type'],
-    pattern_value: row.pattern_value,
-  }));
 
-  return buildMetricSourceData(
+  const source = buildMetricSourceData(
     metricKey,
     latestSnapshot.snapshot_date,
     { owner: repo.owner, name: repo.name },
     rawData!,
     repo.filterConfig,
-    patterns
+    patterns,
+    windowDays
   );
+  return WINDOWED_METRIC_KEYS.has(metricKey)
+    ? { ...source, windowDays }
+    : source;
 }
 
 export function getFixturePackageHealthData(
@@ -957,5 +1020,83 @@ export function getFixtureMetricSource(
       note: 'Fixture source data is synthetic and mirrors the raw GitHub objects shape used in production.',
     },
     entries: syntheticEntries,
+  };
+}
+
+/**
+ * Synthetic activity for the latest fixture snapshot: items spread evenly
+ * across the raw-data window at that snapshot's 30-day rates, so windows the
+ * fixtures do not store still have something plausible to derive from.
+ */
+export function getFixtureHealthActivity(
+  packageName: string
+): HealthActivity | null {
+  const snapshots = getFixtureHealthMetrics(packageName);
+  const latest = snapshots[snapshots.length - 1];
+  if (!latest) return null;
+
+  const HOUR_IN_MS = 60 * 60 * 1000;
+  const endMs = endOfSnapshotDay(latest.snapshotDate).getTime();
+  const startMs = endMs - FULL_FETCH_WINDOW_MS;
+  const spread = (per30Days: number): number[] => {
+    const count = Math.round(
+      (per30Days * FULL_FETCH_WINDOW_MS) / (30 * DAY_IN_MS)
+    );
+    return Array.from(
+      { length: count },
+      (_, index) => startMs + ((index + 0.5) / count) * FULL_FETCH_WINDOW_MS
+    );
+  };
+  /** `afterHours` later, varied a little per item; null once past the snapshot. */
+  const later = (fromMs: number, afterHours: number | null, index: number) => {
+    if (afterHours === null) return null;
+    const atMs = fromMs + afterHours * (0.5 + (index % 3) * 0.5) * HOUR_IN_MS;
+    return atMs <= endMs ? new Date(atMs).toISOString() : null;
+  };
+  /** True for `share` of indexes, evenly interleaved. */
+  const pick = (index: number, share: number) =>
+    Math.floor((index + 1) * share) > Math.floor(index * share);
+
+  const closeShare = Math.min(
+    1,
+    latest.issuesClosed30d / Math.max(1, latest.issuesOpened30d)
+  );
+  const mergeShare = Math.min(
+    1,
+    latest.prsMerged30d / Math.max(1, latest.prsOpened30d)
+  );
+  const contributors = Math.max(1, latest.activeContributors30d);
+
+  return {
+    snapshotDate: latest.snapshotDate,
+    coveredSince: new Date(startMs).toISOString(),
+    issues: spread(latest.issuesOpened30d).map((createdMs, index) => ({
+      createdAt: new Date(createdMs).toISOString(),
+      closedAt: pick(index, closeShare)
+        ? later(createdMs, latest.medianIssueCloseHours, index)
+        : null,
+      firstResponseAt: later(
+        createdMs,
+        latest.medianIssueFirstResponseHours,
+        index
+      ),
+    })),
+    pullRequests: spread(latest.prsOpened30d).map((createdMs, index) => {
+      const mergedAt = pick(index, mergeShare)
+        ? later(createdMs, latest.medianPrMergeHours, index)
+        : null;
+      return {
+        createdAt: new Date(createdMs).toISOString(),
+        mergedAt,
+        // Every eighth unmerged pull request was closed instead.
+        closedAt:
+          mergedAt ??
+          (index % 8 === 7
+            ? later(createdMs, latest.medianPrMergeHours, index)
+            : null),
+        firstReviewAt: later(createdMs, latest.medianPrFirstReviewHours, index),
+        contributor: `fixture-dev-${index % contributors}`,
+      };
+    }),
   };
 }

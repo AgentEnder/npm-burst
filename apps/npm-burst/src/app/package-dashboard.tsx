@@ -60,6 +60,8 @@ export function PackageDashboard({ seed }: { seed: PackageDetailData }) {
   const liveData = useAppStore((s) => s.liveData);
   const totalDownloads = useAppStore((s) => s.totalDownloads);
   const health = useAppStore((s) => s.health);
+  const healthWindow = useAppStore((s) => s.healthWindow);
+  const setHealthWindow = useAppStore((s) => s.setHealthWindow);
   const lowPassFilter = useAppStore((s) => s.lowPassFilter);
   const versionFilter = useAppStore((s) => s.versionFilter);
   const setVersionFilter = useAppStore((s) => s.setVersionFilter);
@@ -210,7 +212,11 @@ export function PackageDashboard({ seed }: { seed: PackageDetailData }) {
               versionReleases={versionReleases}
             />
           ) : viewMode === 'health' ? (
-            <HealthReport health={health} />
+            <HealthReport
+              health={health}
+              healthWindow={healthWindow}
+              onHealthWindowChange={setHealthWindow}
+            />
           ) : null}
         </div>
       )}

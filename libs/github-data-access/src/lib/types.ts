@@ -118,3 +118,56 @@ export interface ComputedHealthMetrics {
 export interface HealthMetricSeriesPoint extends ComputedHealthMetrics {
   snapshotDate: string;
 }
+
+/** One issue, reduced to the timestamps windowed metrics are built from. */
+export interface IssueActivity {
+  createdAt: string;
+  closedAt: string | null;
+  /** First comment by a human other than the author. */
+  firstResponseAt: string | null;
+}
+
+/** One pull request, reduced to the timestamps windowed metrics are built from. */
+export interface PullRequestActivity {
+  createdAt: string;
+  closedAt: string | null;
+  mergedAt: string | null;
+  /** First review by a human other than the author. */
+  firstReviewAt: string | null;
+  /** Author login, or null for a bot — bots are not contributors. */
+  contributor: string | null;
+}
+
+/**
+ * A snapshot's issues and pull requests, label-filtered and bot-resolved, as
+ * the bare timestamps needed to recompute any "trailing N days" metric.
+ */
+export interface HealthActivity {
+  /** The snapshot the activity was read from. */
+  snapshotDate: string;
+  /**
+   * Raw data is a rolling window, so events before this may be missing. A
+   * metric window has to start at or after it to be trusted.
+   */
+  coveredSince: string;
+  issues: IssueActivity[];
+  pullRequests: PullRequestActivity[];
+}
+
+/** The metrics that are counts or durations over a trailing window. */
+export interface WindowedHealthMetrics {
+  issuesOpened: number;
+  issuesClosed: number;
+  prsOpened: number;
+  prsMerged: number;
+  prsClosedUnmerged: number;
+  activeContributors: number;
+  medianIssueFirstResponseHours: number | null;
+  avgIssueCloseHours: number | null;
+  medianIssueCloseHours: number | null;
+  p95IssueCloseHours: number | null;
+  medianPrFirstReviewHours: number | null;
+  avgPrMergeHours: number | null;
+  medianPrMergeHours: number | null;
+  p95PrMergeHours: number | null;
+}

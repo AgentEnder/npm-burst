@@ -2,6 +2,9 @@ import { describe, expect, it } from 'vitest';
 import {
   computeHealthMetrics,
   computeOpenItemAges,
+  computeWindowedMetrics,
+  deriveWindowedMetrics,
+  extractHealthActivity,
   findFirstHumanResponse,
 } from './metrics';
 import type {
@@ -381,5 +384,157 @@ describe('computeOpenItemAges', () => {
       NOW
     );
     expect(result).toEqual({ avgHours: null, p95Hours: null });
+  });
+});
+
+describe('windowed metrics from activity', () => {
+  // Fetched on the 10th, so coverage starts 91 days earlier: 2025-12-09.
+  const rawData = raw({
+    issues: [
+      issue({
+        id: 'old-and-closed',
+        createdAt: '2026-02-12T00:00:00.000Z',
+        closedAt: '2026-02-20T00:00:00.000Z',
+      }),
+      issue({
+        id: 'closed-this-week',
+        createdAt: '2026-02-20T00:00:00.000Z',
+        closedAt: '2026-03-06T00:00:00.000Z',
+      }),
+      issue({
+        id: 'opened-this-week',
+        createdAt: '2026-03-08T00:00:00.000Z',
+        comments: [
+          {
+            createdAt: '2026-03-08T02:00:00.000Z',
+            author: { login: 'triage[bot]' },
+          },
+          {
+            createdAt: '2026-03-08T05:00:00.000Z',
+            author: { login: 'maintainer' },
+          },
+        ],
+      }),
+      issue({
+        id: 'other-label',
+        labels: ['docs'],
+        createdAt: '2026-03-09T00:00:00.000Z',
+      }),
+    ],
+    pullRequests: [
+      pr({
+        id: 'merged-this-week',
+        createdAt: '2026-03-04T00:00:00.000Z',
+        mergedAt: '2026-03-05T00:00:00.000Z',
+        closedAt: '2026-03-05T00:00:00.000Z',
+        author: { login: 'alice' },
+      }),
+      pr({
+        id: 'merged-by-bot',
+        createdAt: '2026-03-07T00:00:00.000Z',
+        mergedAt: '2026-03-07T01:00:00.000Z',
+        closedAt: '2026-03-07T01:00:00.000Z',
+        author: { login: 'renovate[bot]' },
+      }),
+      pr({
+        id: 'merged-last-month',
+        createdAt: '2026-02-10T00:00:00.000Z',
+        mergedAt: '2026-02-14T00:00:00.000Z',
+        closedAt: '2026-02-14T00:00:00.000Z',
+        author: { login: 'bob' },
+      }),
+      pr({
+        id: 'closed-unmerged',
+        createdAt: '2026-03-01T00:00:00.000Z',
+        closedAt: '2026-03-09T00:00:00.000Z',
+        author: { login: 'carol' },
+      }),
+    ],
+  });
+  const activity = extractHealthActivity(
+    rawData,
+    null,
+    BOT_PATTERNS,
+    '2026-03-10'
+  );
+
+  it('reduces raw items to timestamps, resolving bots and first responses', () => {
+    expect(activity.coveredSince).toBe('2025-12-09T00:00:00.000Z');
+    expect(activity.issues[2]).toEqual({
+      createdAt: '2026-03-08T00:00:00.000Z',
+      closedAt: null,
+      firstResponseAt: '2026-03-08T05:00:00.000Z',
+    });
+    expect(activity.pullRequests.map((item) => item.contributor)).toEqual([
+      'alice',
+      null,
+      'bob',
+      'carol',
+    ]);
+  });
+
+  it('applies the label filter before anything reaches the browser', () => {
+    const filtered = extractHealthActivity(
+      rawData,
+      { labels: ['docs'] },
+      BOT_PATTERNS,
+      '2026-03-10'
+    );
+    expect(filtered.issues).toHaveLength(1);
+    expect(filtered.pullRequests).toHaveLength(0);
+  });
+
+  it('counts only what happened inside a 7-day window', () => {
+    expect(computeWindowedMetrics(activity, NOW, 7)).toEqual({
+      issuesOpened: 2,
+      issuesClosed: 1,
+      prsOpened: 2,
+      prsMerged: 2,
+      prsClosedUnmerged: 1,
+      activeContributors: 1,
+      medianIssueFirstResponseHours: 5,
+      avgIssueCloseHours: 336,
+      medianIssueCloseHours: 336,
+      p95IssueCloseHours: 336,
+      medianPrFirstReviewHours: null,
+      avgPrMergeHours: 12.5,
+      medianPrMergeHours: 1,
+      p95PrMergeHours: 24,
+    });
+  });
+
+  it('agrees with the stored 30-day metrics for the same instant', () => {
+    const stored = computeHealthMetrics(rawData, null, BOT_PATTERNS, NOW);
+    const windowed = computeWindowedMetrics(activity, NOW, 30);
+    expect(windowed.issuesOpened).toBe(stored.issuesOpened30d);
+    expect(windowed.issuesClosed).toBe(stored.issuesClosed30d);
+    expect(windowed.prsMerged).toBe(stored.prsMerged30d);
+    expect(windowed.activeContributors).toBe(stored.activeContributors30d);
+    expect(windowed.p95IssueCloseHours).toBe(stored.p95IssueCloseHours);
+    expect(windowed.avgPrMergeHours).toBe(stored.avgPrMergeHours);
+  });
+
+  it('replays an earlier snapshot date without seeing what came after it', () => {
+    // As of the end of Mar 5: the issue opened on the 8th and its response do
+    // not exist yet, and the pull request closed on the 9th is still open.
+    expect(deriveWindowedMetrics(activity, '2026-03-05', 7)).toMatchObject({
+      issuesOpened: 0,
+      issuesClosed: 0,
+      prsOpened: 2,
+      prsMerged: 1,
+      prsClosedUnmerged: 0,
+      activeContributors: 1,
+      medianIssueFirstResponseHours: null,
+    });
+  });
+
+  it('refuses a window that starts before the activity is complete', () => {
+    expect(deriveWindowedMetrics(activity, '2025-12-16', 7)).not.toBeNull();
+    expect(deriveWindowedMetrics(activity, '2025-12-15', 7)).toBeNull();
+    expect(deriveWindowedMetrics(activity, '2025-12-16', 30)).toBeNull();
+  });
+
+  it('refuses a date after the snapshot the activity came from', () => {
+    expect(deriveWindowedMetrics(activity, '2026-03-11', 7)).toBeNull();
   });
 });
