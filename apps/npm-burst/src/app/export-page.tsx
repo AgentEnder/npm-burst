@@ -23,7 +23,13 @@ function FileIcon({ name }: { name: string }) {
   return <FileJson size={16} />;
 }
 
-function FileRow({ file, packageName }: { file: ExportFile; packageName: string }) {
+function FileRow({
+  file,
+  packageName,
+}: {
+  file: ExportFile;
+  packageName: string;
+}) {
   const handleDownload = useCallback(() => {
     const content = file.getContent();
     // Flatten path separators for individual download filenames
@@ -74,7 +80,15 @@ export function ExportPage() {
       health,
       snapshotIndex,
     }),
-    [npmPackageName, liveData, snapshots, versionReleases, totalDownloads, health, snapshotIndex]
+    [
+      npmPackageName,
+      liveData,
+      snapshots,
+      versionReleases,
+      totalDownloads,
+      health,
+      snapshotIndex,
+    ]
   );
 
   const files = useMemo(() => getExportFiles(exportData), [exportData]);
@@ -100,7 +114,9 @@ export function ExportPage() {
 
   const base = import.meta.env.BASE_URL || '/';
   const baseNormalized = base.endsWith('/') ? base : base + '/';
-  const dashboardUrl = `${baseNormalized}package#/${encodeURIComponent(npmPackageName)}`;
+  const dashboardUrl = `${baseNormalized}package#/${encodeURIComponent(
+    npmPackageName
+  )}`;
 
   if (!liveData) {
     return (

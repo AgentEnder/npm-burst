@@ -1,13 +1,5 @@
 import * as JSZip from 'jszip';
-import {
-  bold,
-  h1,
-  h2,
-  h3,
-  lines,
-  link,
-  table,
-} from 'markdown-factory';
+import { bold, h1, h2, h3, lines, link, table } from 'markdown-factory';
 import type { NpmDownloadsByVersion } from '@npm-burst/npm-data-access';
 import type { PackageHealthResponse } from '../../server/functions/health.telefunc';
 import type { Snapshot } from '../../server/functions/snapshots.telefunc';
@@ -47,9 +39,7 @@ function formatDate(dateStr: string): string {
   });
 }
 
-function sortedEntries(
-  downloads: Record<string, number>
-): [string, number][] {
+function sortedEntries(downloads: Record<string, number>): [string, number][] {
   return Object.entries(downloads).sort(([, a], [, b]) => b - a);
 }
 
@@ -76,10 +66,14 @@ function generateMarkdown(data: ExportData): string {
       `${bold('Package:')} ${link(npmUrl, packageName)}`,
       `${bold('Total versions released:')} ${versionReleases.length}`,
       versionReleases.length > 0
-        ? `${bold('First release:')} ${formatDate(versionReleases[versionReleases.length - 1].date)} (${versionReleases[versionReleases.length - 1].version})`
+        ? `${bold('First release:')} ${formatDate(
+            versionReleases[versionReleases.length - 1].date
+          )} (${versionReleases[versionReleases.length - 1].version})`
         : '',
       versionReleases.length > 0
-        ? `${bold('Latest release:')} ${formatDate(versionReleases[0].date)} (${versionReleases[0].version})`
+        ? `${bold('Latest release:')} ${formatDate(versionReleases[0].date)} (${
+            versionReleases[0].version
+          })`
         : ''
     )
   );
@@ -148,7 +142,9 @@ function generateMarkdown(data: ExportData): string {
       'Snapshots Summary',
       lines(
         `${bold('Total snapshots:')} ${snapshots.length}`,
-        `${bold('Date range:')} ${formatDate(snapshots[0].date)} — ${formatDate(snapshots[snapshots.length - 1].date)}`,
+        `${bold('Date range:')} ${formatDate(snapshots[0].date)} — ${formatDate(
+          snapshots[snapshots.length - 1].date
+        )}`,
         '',
         'See individual snapshot JSON files in the `snapshots/` folder for full data.'
       )
@@ -186,10 +182,16 @@ function generateMarkdown(data: ExportData): string {
     volumeSection = h2(
       'Download Volume Summary',
       lines(
-        `${bold('Period:')} ${formatDate(totalDownloads[0].day)} — ${formatDate(totalDownloads[totalDownloads.length - 1].day)}`,
+        `${bold('Period:')} ${formatDate(totalDownloads[0].day)} — ${formatDate(
+          totalDownloads[totalDownloads.length - 1].day
+        )}`,
         `${bold('Total downloads:')} ${formatNumber(totalVol)}`,
-        `${bold('Peak day:')} ${formatDate(peakDay.day)} (${formatNumber(peakDay.downloads)} downloads)`,
-        `${bold('Daily average:')} ${formatNumber(Math.round(totalVol / totalDownloads.length))}`
+        `${bold('Peak day:')} ${formatDate(peakDay.day)} (${formatNumber(
+          peakDay.downloads
+        )} downloads)`,
+        `${bold('Daily average:')} ${formatNumber(
+          Math.round(totalVol / totalDownloads.length)
+        )}`
       )
     );
   }
@@ -200,20 +202,44 @@ function generateMarkdown(data: ExportData): string {
     healthSection = h2(
       'Repository Health',
       lines(
-        `${bold('Repository:')} ${link(`https://github.com/${health.repo.owner}/${health.repo.name}`, `${health.repo.owner}/${health.repo.name}`)}`,
+        `${bold('Repository:')} ${link(
+          `https://github.com/${health.repo.owner}/${health.repo.name}`,
+          `${health.repo.owner}/${health.repo.name}`
+        )}`,
         `${bold('Health snapshots:')} ${health.snapshots.length}`,
         '',
         h3(
           'Latest Metrics',
           table(
             [
-              { metric: 'Issues opened (30d)', value: formatNumber(latest.issuesOpened30d) },
-              { metric: 'Issues closed (30d)', value: formatNumber(latest.issuesClosed30d) },
-              { metric: 'PRs opened (30d)', value: formatNumber(latest.prsOpened30d) },
-              { metric: 'PRs merged (30d)', value: formatNumber(latest.prsMerged30d) },
-              { metric: 'Active contributors (30d)', value: formatNumber(latest.activeContributors30d) },
-              { metric: 'Stale issues', value: formatNumber(latest.staleIssuesCount) },
-              { metric: 'Stale PRs', value: formatNumber(latest.stalePrsCount) },
+              {
+                metric: 'Issues opened (30d)',
+                value: formatNumber(latest.issuesOpened30d),
+              },
+              {
+                metric: 'Issues closed (30d)',
+                value: formatNumber(latest.issuesClosed30d),
+              },
+              {
+                metric: 'PRs opened (30d)',
+                value: formatNumber(latest.prsOpened30d),
+              },
+              {
+                metric: 'PRs merged (30d)',
+                value: formatNumber(latest.prsMerged30d),
+              },
+              {
+                metric: 'Active contributors (30d)',
+                value: formatNumber(latest.activeContributors30d),
+              },
+              {
+                metric: 'Stale issues',
+                value: formatNumber(latest.staleIssuesCount),
+              },
+              {
+                metric: 'Stale PRs',
+                value: formatNumber(latest.stalePrsCount),
+              },
             ],
             ['metric', 'value']
           )
@@ -224,7 +250,10 @@ function generateMarkdown(data: ExportData): string {
 
   const footer = lines(
     '---',
-    `_Exported from ${link('https://npm-burst.com', 'npm-burst')} on ${formatDate(exportDate)}_`
+    `_Exported from ${link(
+      'https://npm-burst.com',
+      'npm-burst'
+    )} on ${formatDate(exportDate)}_`
   );
 
   return h1(
@@ -247,8 +276,14 @@ function generateMarkdown(data: ExportData): string {
  * Each file can be downloaded individually or bundled into a ZIP.
  */
 export function getExportFiles(data: ExportData): ExportFile[] {
-  const { packageName, liveData, snapshots, versionReleases, totalDownloads, health } =
-    data;
+  const {
+    packageName,
+    liveData,
+    snapshots,
+    versionReleases,
+    totalDownloads,
+    health,
+  } = data;
 
   const files: ExportFile[] = [];
 
@@ -284,7 +319,9 @@ export function getExportFiles(data: ExportData): ExportFile[] {
     files.push({
       name: 'live-data.json',
       label: 'Live Downloads',
-      description: `Current week's downloads by version (${Object.keys(liveData.downloads).length} versions)`,
+      description: `Current week's downloads by version (${
+        Object.keys(liveData.downloads).length
+      } versions)`,
       getContent: () => JSON.stringify(liveData, null, 2),
     });
   }
@@ -314,7 +351,11 @@ export function getExportFiles(data: ExportData): ExportFile[] {
     files.push({
       name: 'health.json',
       label: 'Repository Health',
-      description: `GitHub health metrics over ${health.snapshots.length} snapshots${health.repo ? ` for ${health.repo.owner}/${health.repo.name}` : ''}`,
+      description: `GitHub health metrics over ${
+        health.snapshots.length
+      } snapshots${
+        health.repo ? ` for ${health.repo.owner}/${health.repo.name}` : ''
+      }`,
       getContent: () => JSON.stringify(health, null, 2),
     });
   }
